@@ -14,7 +14,7 @@ public final class ServerSession {
     public final ServerInfo server;
     public final ClientState state;
     public final SessionResourcePacks resourcePacks;
-    public final IntegratedServer localServer;
+    public IntegratedServer localServer;
     public ServerSession returnSession;
     public ClientConnection connection;
     public boolean joined;

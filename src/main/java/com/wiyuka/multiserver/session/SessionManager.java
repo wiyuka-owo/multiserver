@@ -22,12 +22,13 @@ import net.minecraft.client.network.ClientCommonNetworkHandler;
 import net.minecraft.client.network.ClientPlayNetworkHandler;
 import net.minecraft.client.network.ServerInfo;
 import net.minecraft.client.option.KeyBinding;
+import net.minecraft.client.session.report.ReporterEnvironment;
 import net.minecraft.network.ClientConnection;
 import net.minecraft.network.listener.PacketListener;
 import net.minecraft.text.Text;
 
 public final class SessionManager {
-    public static final int MAX_SESSIONS = 4;
+    private final int maxSessions;
 
     private final MinecraftClient client;
     private final List<ServerSession> sessions = new ArrayList<>();
@@ -42,8 +43,9 @@ public final class SessionManager {
     private boolean stopping;
     private Text notice = Text.empty();
 
-    public SessionManager(MinecraftClient client) {
+    public SessionManager(MinecraftClient client, int maxSessions) {
         this.client = client;
+        this.maxSessions = maxSessions;
         this.resourcePacks = new SessionPackCoordinator(client, this);
         this.visible = new VisibleClient(client);
         this.worldSaves = new WorldSaves(client);
@@ -55,6 +57,10 @@ public final class SessionManager {
 
     public ServerSession selected() {
         return selected;
+    }
+
+    public int maxSessions() {
+        return maxSessions;
     }
 
     public SwitchAnimation animation() {
@@ -96,23 +102,42 @@ public final class SessionManager {
             }
         }
 
-        long activeCount = sessions.stream().filter(session -> !session.closed).count();
-        if (activeCount >= MAX_SESSIONS) {
-            showNotice(Text.translatable("multiserver.limit", MAX_SESSIONS));
+        return beginSession(server, false);
+    }
+
+    // Vanilla has confirmed the save. Merely browsing, cancelling or selecting a
+    // locked save never detaches the foreground session.
+    public boolean prepareLocalWorld(String name) {
+        if (stopping || isBackground()) return false;
+        return beginSession(new ServerInfo(name, "", ServerInfo.ServerType.OTHER), true);
+    }
+
+    private boolean beginSession(ServerInfo server, boolean local) {
+        if (sessions.stream().filter(session -> !session.closed).count() >= maxSessions) {
+            showNotice(Text.translatable("multiserver.limit", maxSessions));
             return false;
         }
+        if (selected != null && !selected.joined) return false;
 
         animation.cancel();
         ServerSession previous = selected;
         suspendSelected();
+        // A world-loading/progress screen belongs to this launch, not to the old session.
+        if (local && previous != null) previous.state.screen = null;
         visible.clearWorld();
-        visible.installFreshUi(server);
+        visible.installFreshUi(local ? ReporterEnvironment.ofIntegratedServer() : ReporterEnvironment.ofThirdPartyServer(server.address));
 
         selected = new ServerSession(server, client);
         selected.returnSession = previous;
         sessions.add(selected);
         notice = Text.empty();
         return true;
+    }
+
+    public void bindLocalWorld(ClientConnection connection) {
+        // startIntegratedServer installed both objects; bind before the first login tick.
+        selected.localServer = client.getServer();
+        bind(selected, connection);
     }
 
     public void bind(ClientConnection connection) {
@@ -141,14 +166,6 @@ public final class SessionManager {
 
     public void joined(ClientPlayNetworkHandler handler) {
         ServerSession session = find(handler.getConnection());
-        if (session == null && client.isInSingleplayer()) {
-            ServerInfo info = new ServerInfo(client.getServer().getSaveProperties().getLevelName(), "", ServerInfo.ServerType.OTHER);
-            session = new ServerSession(info, client);
-            session.connection = handler.getConnection();
-            sessions.add(session);
-            selected = session;
-        }
-
         if (session == null) return;
         session.joined = true;
         session.returnSession = null;

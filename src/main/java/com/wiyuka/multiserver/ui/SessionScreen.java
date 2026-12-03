@@ -7,6 +7,7 @@ import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.screen.Screen;
 import net.minecraft.client.gui.screen.TitleScreen;
 import net.minecraft.client.gui.screen.multiplayer.MultiplayerScreen;
+import net.minecraft.client.gui.screen.world.SelectWorldScreen;
 import net.minecraft.client.gui.widget.ButtonWidget;
 import net.minecraft.text.Text;
 
@@ -32,6 +33,9 @@ public final class SessionScreen extends Screen {
     private ServerSession displayedSelection;
     private int left;
     private int cardWidth;
+    private int page = -1;
+    private int pageSize;
+    private int pageCount;
 
     public SessionScreen(SessionManager manager) {
         super(Text.translatable("multiserver.title"));
@@ -44,6 +48,7 @@ public final class SessionScreen extends Screen {
         this.displayedSelection = manager.selected();
 
         calculateLayout();
+        if (pageCount > 1) initPageButtons();
         initSlotWidgets();
         initBottomWidgets();
     }
@@ -51,10 +56,31 @@ public final class SessionScreen extends Screen {
     private void calculateLayout() {
         this.cardWidth = (Math.min(600, width - 32) - GAP) / COLUMNS;
         this.left = (width - cardWidth * COLUMNS - GAP) / 2;
+        int rows = Math.max(1, (height - 52 - TOP + GAP) / (CARD_HEIGHT + GAP));
+        pageSize = rows * COLUMNS;
+        pageCount = (manager.maxSessions() + pageSize - 1) / pageSize;
+        if (page < 0) page = displayedSelection == null ? 0 : Math.max(0, displayed.indexOf(displayedSelection)) / pageSize;
+        page = Math.min(page, pageCount - 1);
+    }
+
+    private void initPageButtons() {
+        addDrawableChild(ButtonWidget.builder(Text.literal("◀"), button -> changePage(-1))
+                .dimensions(left, 6, 30, 18).build()).active = page > 0;
+        addDrawableChild(ButtonWidget.builder(Text.literal("▶"), button -> changePage(1))
+                .dimensions(width - left - 30, 6, 30, 18).build()).active = page + 1 < pageCount;
+    }
+
+    private void changePage(int direction) {
+        page += direction;
+        clearAndInit();
+    }
+
+    private int pageEnd() {
+        return Math.min((page + 1) * pageSize, manager.maxSessions());
     }
 
     private void initSlotWidgets() {
-        for (int i = 0; i < SessionManager.MAX_SESSIONS; i++) {
+        for (int i = page * pageSize; i < pageEnd(); i++) {
             int x = cardX(i);
             int y = cardY(i);
 
@@ -87,13 +113,15 @@ public final class SessionScreen extends Screen {
     }
 
     private void initEmptySlotWidget(int x, int y) {
-        int buttonX = x + 8;
         int buttonY = y + 43;
-        int buttonWidth = cardWidth - 16;
+        int buttonWidth = (cardWidth - 20) / 2;
 
+        addDrawableChild(ButtonWidget.builder(Text.translatable("menu.singleplayer"),
+                        button -> client.setScreen(new SelectWorldScreen(this)))
+                .dimensions(x + 8, buttonY, buttonWidth, 18).build());
         addDrawableChild(ButtonWidget.builder(Text.translatable("multiserver.connect"),
                         button -> client.setScreen(new MultiplayerScreen(this)))
-                .dimensions(buttonX, buttonY, buttonWidth, 18).build());
+                .dimensions(x + cardWidth - 8 - buttonWidth, buttonY, buttonWidth, 18).build());
     }
 
     private void initBottomWidgets() {
@@ -110,10 +138,11 @@ public final class SessionScreen extends Screen {
 
     @Override
     public void render(DrawContext draw, int mouseX, int mouseY, float delta) {
-        draw.drawCenteredTextWithShadow(textRenderer, title, width / 2, 12, COLOR_TITLE);
+        Text heading = pageCount == 1 ? title : title.copy().append("  " + (page + 1) + "/" + pageCount);
+        draw.drawCenteredTextWithShadow(textRenderer, heading, width / 2, 12, COLOR_TITLE);
         draw.drawCenteredTextWithShadow(textRenderer, Text.translatable("multiserver.shortcuts"), width / 2, 28, COLOR_SHORTCUTS);
 
-        for (int i = 0; i < SessionManager.MAX_SESSIONS; i++) {
+        for (int i = page * pageSize; i < pageEnd(); i++) {
             renderSlot(draw, i);
         }
 
@@ -158,7 +187,7 @@ public final class SessionScreen extends Screen {
 
     private void renderNotice(DrawContext draw) {
         if (!manager.notice().getString().isEmpty()) {
-            int noticeY = cardY(SessionManager.MAX_SESSIONS - 1) + CARD_HEIGHT + 4;
+            int noticeY = cardY(pageEnd() - 1) + CARD_HEIGHT + 4;
             int noticeWidth = cardWidth * COLUMNS + GAP;
             draw.drawWrappedTextWithShadow(textRenderer, manager.notice(), left, noticeY, noticeWidth, COLOR_NOTICE);
         }
@@ -174,7 +203,7 @@ public final class SessionScreen extends Screen {
     }
 
     private int cardY(int index) {
-        return TOP + index / COLUMNS * (CARD_HEIGHT + GAP);
+        return TOP + (index % pageSize) / COLUMNS * (CARD_HEIGHT + GAP);
     }
 
     @Override

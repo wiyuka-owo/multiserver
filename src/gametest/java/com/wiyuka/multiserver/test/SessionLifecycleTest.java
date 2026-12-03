@@ -1,7 +1,9 @@
 package com.wiyuka.multiserver.test;
 
 import com.wiyuka.multiserver.MultiServerClient;
+import com.wiyuka.multiserver.MultiServerConfig;
 import com.wiyuka.multiserver.session.ServerSession;
+import com.wiyuka.multiserver.session.SessionManager;
 import com.wiyuka.multiserver.ui.SessionScreen;
 import com.wiyuka.multiserver.ui.SwitchAnimation;
 import java.nio.file.Files;
@@ -16,6 +18,8 @@ import net.minecraft.client.gui.screen.GameMenuScreen;
 import net.minecraft.client.gui.screen.TitleScreen;
 import net.minecraft.client.gui.screen.multiplayer.ConnectScreen;
 import net.minecraft.client.gui.screen.multiplayer.MultiplayerScreen;
+import net.minecraft.client.gui.screen.world.SelectWorldScreen;
+import net.minecraft.client.gui.screen.world.WorldListWidget;
 import net.minecraft.client.gui.widget.ButtonWidget;
 import net.minecraft.client.input.KeyInput;
 import net.minecraft.client.network.ServerAddress;
@@ -23,6 +27,7 @@ import net.minecraft.client.network.ServerInfo;
 import net.minecraft.client.texture.SpriteAtlasTexture;
 import net.minecraft.item.Items;
 import net.minecraft.screen.ScreenTexts;
+import net.minecraft.text.Text;
 import net.minecraft.util.math.BlockPos;
 import org.lwjgl.glfw.GLFW;
 
@@ -41,6 +46,13 @@ public final class SessionLifecycleTest implements FabricClientGameTest {
             ServerSession second = connect(context, "B", b.port);
             ServerSession third = connect(context, "C", c.port);
             ServerSession fourth = connect(context, "D", d.port);
+            context.runOnClient(client -> {
+                var manager = MultiServerClient.manager();
+                check(manager.maxSessions() == 4 && !manager.prepareLocalWorld("full")
+                                && !manager.prepareConnection(new ServerInfo("Extra", "unused", ServerInfo.ServerType.OTHER))
+                                && manager.sessions().size() == 4 && manager.selected() == fourth,
+                        "A full panel rejects both local and remote launches without replacing the foreground");
+            });
             disconnectFromPauseMenu(context);
             context.waitTicks(20);
             context.runOnClient(client -> {
@@ -136,11 +148,81 @@ public final class SessionLifecycleTest implements FabricClientGameTest {
             disconnectFromPauseMenu(context);
             context.waitFor(client -> client.world == null && client.currentScreen instanceof TitleScreen
                     && MultiServerClient.manager().sessions().isEmpty(), 1000);
-            Files.writeString(root.resolve("PASS.txt"), "PASS: vanilla menu disconnect, three surviving contexts, last remote disconnect, singleplayer plus three servers, background local ticks, same-world restoration, local save and reopen, last local disconnect.\n");
+            var originalRemote = connect(context, "A", a.port);
+            long logins = a.loginCount();
+            context.runOnClient(client -> MultiServerClient.manager().openScreen());
+            press(context, Text.translatable("menu.singleplayer"));
+            context.runOnClient(client -> {
+                check(client.currentScreen instanceof SelectWorldScreen, "Left button opens vanilla world picker");
+                client.currentScreen.close();
+                check(client.currentScreen instanceof SessionScreen && MultiServerClient.manager().selected() == originalRemote
+                                && MultiServerClient.manager().sessions().size() == 1,
+                        "Cancelling the world picker keeps the server and consumes no slot");
+            });
+            press(context, Text.translatable("multiserver.connect"));
+            context.runOnClient(client -> {
+                check(client.currentScreen instanceof MultiplayerScreen, "Right button opens vanilla server list");
+                client.currentScreen.close();
+            });
+            press(context, Text.translatable("menu.singleplayer"));
+            String directoryName = save.getSaveDirectory().getFileName().toString();
+            context.waitFor(client -> findSave(client.currentScreen, directoryName) != null, 1000);
+            context.runOnClient(client -> findSave(client.currentScreen, directoryName).play());
+            context.waitFor(client -> client.currentScreen == null && client.player != null && client.isInSingleplayer()
+                    && client.player.getInventory().count(Items.DIAMOND) == 9, 4000);
+            var fromSlot = context.computeOnClient(client -> MultiServerClient.manager().selected());
+            context.runOnClient(client -> check(fromSlot.localServer == client.getServer() && fromSlot != originalRemote
+                            && MultiServerClient.manager().sessions().size() == 2,
+                    "The existing save owns its own slot and integrated server"));
+            activate(context, originalRemote);
+            context.runOnClient(client -> check(client.world == originalRemote.state.world && client.currentScreen == null
+                            && !client.isInSingleplayer(), "Switching back restores the live remote world"));
+            check(a.command("list").contains("1 of a max") && a.loginCount() == logins,
+                    "The remote player stayed online without reconnecting during the local launch");
+            activate(context, fromSlot);
+            disconnectFromPauseMenu(context);
+            context.runOnClient(client -> check(MultiServerClient.manager().selected() == originalRemote
+                            && originalRemote.isOpen(), "Save and quit returns to the original server"));
+            disconnectFromPauseMenu(context);
+            context.setScreen(TitleScreen::new);
+            Path config = root.resolve("config-test/multiserver.properties");
+            check(MultiServerConfig.loadMaxSessions(config) == 4 && Files.exists(config), "Missing config is generated");
+            for (String input : List.of("1", "7", "64", "0", "65", "oops")) {
+                String contents = "maxSessions=" + input;
+                Files.writeString(config, contents);
+                int expected = List.of("1", "7", "64").contains(input) ? Integer.parseInt(input) : 4;
+                check(MultiServerConfig.loadMaxSessions(config) == expected && Files.readString(config).equals(contents),
+                        "Config value " + input + " is handled without overwriting it");
+            }
+            Files.writeString(config, "maxSessions=7");
+            context.runOnClient(client -> {
+                var panel = new SessionScreen(new SessionManager(client, MultiServerConfig.loadMaxSessions(config)));
+                client.setScreen(panel);
+                panel.resize(320, 240); // two rows, four slots on page one and three on page two
+                String label = Text.translatable("menu.singleplayer").getString();
+                check(panel.children().stream().filter(child -> child instanceof ButtonWidget widget && widget.getMessage().getString().equals(label)).count() == 4,
+                        "First page of a seven-slot config has four slots");
+            });
+            press(context, Text.literal("▶"));
+            context.runOnClient(client -> {
+                String label = Text.translatable("menu.singleplayer").getString();
+                check(client.currentScreen.children().stream().filter(child -> child instanceof ButtonWidget widget && widget.getMessage().getString().equals(label)).count() == 3,
+                        "Last page of a seven-slot config has three slots");
+            });
+            context.setScreen(TitleScreen::new);
+            Files.writeString(root.resolve("PASS.txt"), "PASS: remote/local lifecycle, reopening a save from an online server without reconnect, cancel and capacity checks, config generation/validation, seven-slot pagination.\n");
             MultiServerClient.LOGGER.info("MULTISERVER LIFECYCLE PASSED: {}", root);
         } catch (Exception exception) {
             throw new AssertionError("Session lifecycle failed; logs: " + root, exception);
         }
+    }
+
+    private static WorldListWidget.WorldEntry findSave(net.minecraft.client.gui.screen.Screen screen, String directory) {
+        if (!(screen instanceof SelectWorldScreen)) return null;
+        return screen.children().stream().filter(WorldListWidget.class::isInstance).map(WorldListWidget.class::cast)
+                .flatMap(list -> list.children().stream()).filter(WorldListWidget.WorldEntry.class::isInstance)
+                .map(WorldListWidget.WorldEntry.class::cast).filter(entry -> entry.getLevel().getName().equals(directory))
+                .findFirst().orElse(null);
     }
 
     private static ServerSession connect(ClientGameTestContext context, String name, int port) {
