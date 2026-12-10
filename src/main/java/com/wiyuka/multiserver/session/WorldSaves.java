@@ -5,7 +5,6 @@ import java.util.ArrayList;
 import java.util.List;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.screen.MessageScreen;
-import net.minecraft.client.gui.screen.Screen;
 import net.minecraft.client.gui.screen.TitleScreen;
 import net.minecraft.server.integrated.IntegratedServer;
 import net.minecraft.text.Text;
@@ -13,7 +12,10 @@ import net.minecraft.text.Text;
 final class WorldSaves {
     private final MinecraftClient client;
     private final List<IntegratedServer> saving = new ArrayList<>();
-    private Screen progressScreen;
+
+    private static final class SavingWorldScreen extends MessageScreen {
+        SavingWorldScreen() { super(Text.translatable("menu.savingLevel")); }
+    }
 
     WorldSaves(MinecraftClient client) {
         this.client = client;
@@ -25,18 +27,16 @@ final class WorldSaves {
 
     void tick() {
         saving.removeIf(IntegratedServer::isStopping);
-        if (progressScreen != null && saving.isEmpty()) {
-            if (client.currentScreen == progressScreen) {
-                client.setScreen(new TitleScreen());
-            }
-            progressScreen = null;
+        // A modal (e.g. Flashback's replay decision) can restore our screen after the server stops.
+        // Only dismiss our own progress screen, whenever it is visible again.
+        if (saving.isEmpty() && client.currentScreen instanceof SavingWorldScreen) {
+            client.setScreen(new TitleScreen());
         }
     }
 
     boolean showProgress() {
         if (saving.isEmpty()) return false;
-        progressScreen = new MessageScreen(Text.translatable("menu.savingLevel"));
-        client.setScreen(progressScreen);
+        client.setScreen(new SavingWorldScreen());
         return true;
     }
 

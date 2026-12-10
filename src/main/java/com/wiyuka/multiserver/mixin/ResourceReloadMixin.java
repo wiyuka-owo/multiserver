@@ -12,8 +12,10 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 abstract class ResourceReloadMixin {
     @Inject(method = "reload", at = @At("HEAD"))
     private void multiserver$preserveResources(CallbackInfoReturnable<?> cir) {
-        if ((Object) this == MinecraftClient.getInstance().getResourceManager()) {
-            MultiServerClient.manager().resourcePacks().cache().beforeReload();
+        var sessions = MultiServerClient.manager();
+        var client = MinecraftClient.getInstance();
+        if (sessions != null && client != null && (Object) this == client.getResourceManager()) {
+            sessions.resourcePacks().cache().beforeReload();
         }
     }
 }

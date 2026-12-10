@@ -12,8 +12,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.font.Font;
+import net.minecraft.client.font.FontFilterType;
 import net.minecraft.client.font.FontManager;
 import net.minecraft.client.font.FontStorage;
 import net.minecraft.client.font.GlyphAtlasTexture;
@@ -53,6 +55,9 @@ public final class ResourceBankCache implements AutoCloseable {
     private ResourcePackProvider previousProvider;
     private boolean preparing;
     private boolean invalidationPending;
+    private boolean holdingOutgoingFonts;
+    private boolean skipNextCapture;
+    private Set<FontFilterType> fontFilters;
     private AtlasManager preparedAtlas;
 
     private long reloadCount;
@@ -75,10 +80,11 @@ public final class ResourceBankCache implements AutoCloseable {
 
     void finishedReload() {
         preparing = false;
+        holdingOutgoingFonts = false;
         preparedAtlas = null;
         if (invalidationPending) {
             invalidationPending = false;
-            close();
+            invalidate("font filters changed during reload");
         }
     }
 
@@ -88,15 +94,28 @@ public final class ResourceBankCache implements AutoCloseable {
         if (superseded != null) superseded.close();
     }
 
-    public void invalidateFontOptions() {
-        if (preparing) {
-            invalidationPending = true;
-        } else {
-            close();
-        }
+    public void observeFontFilters(Set<FontFilterType> active) {
+        if (active.equals(fontFilters)) return;
+        boolean hadBaseline = fontFilters != null;
+        fontFilters = Set.copyOf(active);
+        if (!hadBaseline && banks.isEmpty()) return;
+
+        if (preparing) invalidationPending = true;
+        else invalidate("font filters changed");
     }
 
-    void prepareReload(List<ReloadScheduler.PackInfo> current) {
+    public boolean holdingOutgoingFonts() {
+        return holdingOutgoingFonts;
+    }
+
+    private static String key(List<ReloadScheduler.PackInfo> stack) {
+        // Correlate events (including equal UUIDs with distinct downloads) without logging paths, URLs or UUIDs.
+        return stack.isEmpty() ? "base" : stack.size() + "@" + Integer.toUnsignedString(stack.hashCode(), 16);
+    }
+
+    void prepareReload(List<ReloadScheduler.PackInfo> current, List<ReloadScheduler.PackInfo> desired) {
+        MultiServerClient.LOGGER.info("Resource bank miss: {} -> {} ({} inactive banks); starting full reload",
+                key(current), key(desired), banks.size());
         preparingFrom = current;
         previousProvider = client.getServerResourcePackProvider().packProvider;
     }
@@ -107,30 +126,51 @@ public final class ResourceBankCache implements AutoCloseable {
         if (preparing) return;
         if (preparingFrom == null) {
             finishedReload();
+            String caller = StackWalker.getInstance().walk(frames -> frames.skip(2).limit(6)
+                    .map(f -> f.getClassName() + "#" + f.getMethodName()).collect(Collectors.joining(" <- ")));
+            MultiServerClient.LOGGER.info("External client resource reload (evicting {} inactive banks): {}", banks.size(), caller);
             close();
             return;
         }
 
         List<ReloadScheduler.PackInfo> previous = preparingFrom;
         preparingFrom = null;
+        PackFontAtlas.State atlasState = PackFontAtlas.capture();
+        if (skipNextCapture || atlasState == null) {
+            skipNextCapture = false;
+            previousProvider = null;
+            invalidate("font atlas state unavailable or global settings changed");
+            return;
+        }
 
         ResourcePackProvider nextProvider = client.getServerResourcePackProvider().packProvider;
         client.getServerResourcePackProvider().packProvider = previousProvider;
-        banks.put(previous, capture());
+        banks.put(previous, capture(atlasState));
         client.getServerResourcePackProvider().packProvider = nextProvider;
         previousProvider = null;
 
         preparing = true;
+        holdingOutgoingFonts = true;
+        MultiServerClient.LOGGER.debug("Retained outgoing resource bank {} ({} inactive banks)", key(previous), banks.size());
         resources().activeManager = new LifecycledResourceManagerImpl(ResourceType.CLIENT_RESOURCES, List.of());
     }
 
     boolean activate(List<ReloadScheduler.PackInfo> current, List<ReloadScheduler.PackInfo> desired) {
-        Bank target = banks.remove(desired);
-        if (target == null) {
+        Bank target = banks.get(desired);
+        if (target == null) return false;
+
+        var currentAtlas = PackFontAtlas.capture();
+        // Capture with the outgoing pack's state before restoring the target's pack-local flag.
+        // If that flag cannot safely be restored, keep the active resources live and use vanilla.
+        Bank outgoing = currentAtlas != null ? capture(currentAtlas) : null;
+        if (outgoing == null || !PackFontAtlas.restore(target.fontAtlas, currentAtlas)) {
+            // Do not close outgoing: it is an unpublished view of the still-active resources.
+            skipNextCapture = true;
+            invalidate("global font atlas settings changed or state unavailable");
             return false;
         }
-
-        banks.put(current, capture());
+        banks.remove(desired);
+        banks.put(current, outgoing);
         client.getSoundManager().stopAll();
         soundLoader().close();
         target.restore();
@@ -142,7 +182,7 @@ public final class ResourceBankCache implements AutoCloseable {
             client.world.reloadColor();
         }
 
-        MultiServerClient.LOGGER.info("Restored cached resources ({} inactive banks)", banks.size());
+        MultiServerClient.LOGGER.info("Restored cached resources {} -> {} ({} inactive banks)", key(current), key(desired), banks.size());
         return true;
     }
 
@@ -151,6 +191,7 @@ public final class ResourceBankCache implements AutoCloseable {
             if (live.contains(entry.getKey())) {
                 return false;
             }
+            MultiServerClient.LOGGER.info("Evicting resource bank {}: pack stack no longer belongs to a live session", key(entry.getKey()));
             entry.getValue().close();
             return true;
         });
@@ -160,6 +201,11 @@ public final class ResourceBankCache implements AutoCloseable {
     public void close() {
         banks.values().forEach(Bank::close);
         banks.clear();
+    }
+
+    private void invalidate(String reason) {
+        if (!banks.isEmpty()) MultiServerClient.LOGGER.info("Invalidating {} inactive resource banks: {}", banks.size(), reason);
+        close();
     }
 
     public void prepareAtlases(Runnable prepare) {
@@ -200,6 +246,7 @@ public final class ResourceBankCache implements AutoCloseable {
     }
 
     public void detachFonts() {
+        holdingOutgoingFonts = false;
         fonts().fonts.clear();
         fonts().fontStorages.clear();
         fonts().spriteGlyphs.clear();
@@ -219,8 +266,8 @@ public final class ResourceBankCache implements AutoCloseable {
         client.worldRenderer.skyRendering = null;
     }
 
-    private Bank capture() {
-        Bank bank = new Bank();
+    private Bank capture(PackFontAtlas.State atlasState) {
+        Bank bank = new Bank(atlasState);
         captureCoreAndAtlases(bank);
         captureModelsAndRenderers(bank);
         captureLanguagesAndColors(bank);
@@ -379,6 +426,7 @@ public final class ResourceBankCache implements AutoCloseable {
     }
 
     private final class Bank implements AutoCloseable {
+        private final PackFontAtlas.State fontAtlas;
         private final List<Runnable> restoreActions = new ArrayList<>();
         private final Map<Identifier, AbstractTexture> textureState = captureTextures();
         private final List<FontStorage> storages = new ArrayList<>(fonts().fontStorages.values());
@@ -389,6 +437,10 @@ public final class ResourceBankCache implements AutoCloseable {
         private final Set<CompiledShader> shaders = new HashSet<>(backend().shaderCompileCache.values());
         private final SkyRendering sky = client.worldRenderer.skyRendering;
         private final Language language = Language.getInstance();
+
+        private Bank(PackFontAtlas.State fontAtlas) {
+            this.fontAtlas = fontAtlas;
+        }
 
         <T> void ref(T value, Consumer<T> setter) {
             restoreActions.add(() -> setter.accept(value));

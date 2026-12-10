@@ -19,6 +19,7 @@ import it.unimi.dsi.fastutil.ints.IntSets;
 import net.minecraft.client.font.Font;
 import net.fabricmc.fabric.api.client.gametest.v1.FabricClientGameTest;
 import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
+import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.screen.ConfirmScreen;
 import net.minecraft.client.gui.screen.TitleScreen;
@@ -52,8 +53,11 @@ public final class SessionFeaturesTest implements FabricClientGameTest {
              LocalTestServer c = new LocalTestServer(root, "server-c", packs.c);
              LocalTestServer d = new LocalTestServer(root, "server-d")) {
             context.waitFor(client -> a.ready() && b.ready() && c.ready() && d.ready(), 16_000);
+            Optional<Boolean> baseAtlasMode = context.computeOnClient(client -> immediatelyFastAtlasMode());
+            var firstPresentation = PackPresentationProbe.count(context);
             ServerSession first = connect(context, "Test A", a.port);
             waitPack(context, "A");
+            PackPresentationProbe.expectSplashes(context, firstPresentation, 1, "Initial server join applies and acknowledges its required pack with the vanilla loading screen");
             ServerSession second = connect(context, "Test B", b.port);
             waitPack(context, "B");
             check(first.isOpen(), "Required packs with the same UUID remain isolated across servers");
@@ -133,6 +137,17 @@ public final class SessionFeaturesTest implements FabricClientGameTest {
             a.command("execute as @a at @s run tp @s ~ ~ ~ 0 60");
             b.command("execute as @a at @s run tp @s ~ ~ ~ 0 60");
             for (int direction : new int[] {1, -1}) {
+                if (direction == -1) {
+                    context.runOnClient(client -> {
+                        var cache = MultiServerClient.manager().resourcePacks().cache();
+                        int banks = cache.size();
+                        check(banks >= 3, "All three inactive pack stacks were retained");
+                        // Mirrors the ordinary refresh used by ImmediatelyFast (GameOptions unchanged).
+                        client.fontManager.setActiveFilters(client.options);
+                        client.fontManager.setActiveFilters(client.options);
+                        check(cache.size() == banks, "Repeated equal font filters do not evict warmed banks");
+                    });
+                }
                 long reloads = context.computeOnClient(client -> MultiServerClient.manager().resourcePacks().cache().reloadCount());
                 for (int step = 1; step <= 4; step++) {
                     int index = Math.floorMod(3 + direction * step, 4);
@@ -140,6 +155,8 @@ public final class SessionFeaturesTest implements FabricClientGameTest {
                     waitPack(context, markers[index]);
                     String expected = markers[index];
                     context.runOnClient(client -> {
+                        baseAtlasMode.ifPresent(base -> check(immediatelyFastAtlasMode().orElseThrow()
+                                == (base && !expected.equals("A")), "ImmediatelyFast atlas mode follows pack: " + expected));
                         Object atlas = client.getTextureManager().getTexture(SpriteAtlasTexture.BLOCK_ATLAS_TEXTURE).getGlTexture();
                         Object model = client.getBlockRenderManager().getModel(Blocks.STONE.getDefaultState());
                         Object pipeline = RenderSystem.getDevice().precompilePipeline(RenderPipelines.SOLID_BLOCK, null);
@@ -191,7 +208,7 @@ public final class SessionFeaturesTest implements FabricClientGameTest {
                 });
                 manager.activate(fourth);
             });
-            context.runOnClient(client -> client.reloadResources());
+            PackPresentationProbe.manual(context);
             context.waitFor(client -> client.getOverlay() == null && MultiServerClient.manager().resourcePacks().cache().size() == 0, 8000);
             check(fontCloseAttempted.get(), "Invalidation attempts to close the failing font provider");
             context.runOnClient(client -> check(((GpuTexture) atlases.get("A")).isClosed(), "Invalidation releases the old cached GPU atlas"));
@@ -200,6 +217,24 @@ public final class SessionFeaturesTest implements FabricClientGameTest {
             context.runOnClient(client -> check(client.getTextureManager().getTexture(SpriteAtlasTexture.BLOCK_ATLAS_TEXTURE).getGlTexture() != atlases.get("A"),
                     "Manual resource reload invalidates old GPU resources and prepares a fresh bank"));
             for (int i = 1; i < 4; i++) { switchTo(context, sessions.get(i), 1); waitPack(context, markers[i]); }
+            for (boolean unicode : new boolean[]{true, false}) {
+                context.runOnClient(client -> {
+                    var cache = MultiServerClient.manager().resourcePacks().cache();
+                    var option = unicode ? client.options.getForceUnicodeFont() : client.options.getJapaneseGlyphVariants();
+                    boolean original = option.getValue();
+                    check(cache.size() > 0, "Font option invalidation starts with warmed resources");
+                    try {
+                        option.setValue(!original);
+                        check(cache.size() == 0, "Actually changing " + (unicode ? "Unicode" : "Japanese glyphs") + " evicts inactive banks");
+                    } finally {
+                        option.setValue(original);
+                    }
+                });
+                switchTo(context, first, 1);
+                waitPack(context, "A");
+                switchTo(context, fourth, -1);
+                waitPack(context, "");
+            }
             testBrokenTexture(context, fourth, sessions, packs.brokenTexture);
             long deadline = System.nanoTime() + 25_000_000_000L;
             while (System.nanoTime() < deadline) { context.waitTicks(5); Thread.sleep(20); }
@@ -217,15 +252,27 @@ public final class SessionFeaturesTest implements FabricClientGameTest {
             waitPack(context, "");
             context.waitFor(client -> MultiServerClient.manager().resourcePacks().cache().size() == 0, 200);
             context.setScreen(TitleScreen::new);
-            Files.writeString(root.resolve("PASS.txt"), "PASS: four sessions, both shortcut directions and wraparound, fifth connection limit, required packs with overlapping UUIDs, background pack push/pop, zero-reload cached switching with original GPU atlases and shader pipelines, baked models, per-bank fonts/translations/sounds, F3+T invalidation and GPU disposal despite a failing font, corrupt texture reload failure and resource fallback, login/configuration cancellation and delayed callbacks, four-session keepalive, disconnect recovery, final cache disposal.\n");
+            Files.writeString(root.resolve("PASS.txt"), "PASS: four sessions, both shortcut directions and wraparound, fifth connection limit, required packs with overlapping UUIDs, background pack push/pop, zero-reload cached switching with original GPU atlases and shader pipelines, baked models, per-bank fonts/translations/sounds, repeated equal font filters retain banks, changed Unicode/Japanese options invalidate banks, ImmediatelyFast runtime atlas fixture: " + baseAtlasMode + ", F3+T invalidation and GPU disposal despite a failing font, corrupt texture reload failure and resource fallback, login/configuration cancellation and delayed callbacks, four-session keepalive, disconnect recovery, final cache disposal.\n");
             MultiServerClient.LOGGER.info("MULTISERVER FEATURES PASSED: {}", root);
         } catch (Exception exception) {
             throw new AssertionError("Session features failed; logs: " + root, exception);
         }
     }
 
+    /** Query the real optional mod, independent of the production bridge. */
+    private static Optional<Boolean> immediatelyFastAtlasMode() {
+        if (!FabricLoader.getInstance().isModLoaded("immediatelyfast")) return Optional.empty();
+        try {
+            Object runtime = Class.forName("net.raphimc.immediatelyfast.ImmediatelyFast").getField("runtimeConfig").get(null);
+            return Optional.of(runtime.getClass().getField("font_atlas_resizing").getBoolean(runtime));
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError("Could not observe ImmediatelyFast's runtime font atlas mode", e);
+        }
+    }
+
     private static void testBrokenTexture(ClientGameTestContext context, ServerSession session,
                                           List<ServerSession> sessions, TestResourcePacks.Pack pack) {
+        var presentations = PackPresentationProbe.count(context);
         Identifier texture = Identifier.of("multiserver", "textures/reload_failure.png");
         GpuTexture previousAtlas = context.computeOnClient(client ->
                 client.getTextureManager().getTexture(SpriteAtlasTexture.BLOCK_ATLAS_TEXTURE).getGlTexture());
@@ -240,6 +287,7 @@ public final class SessionFeaturesTest implements FabricClientGameTest {
                 && session.resourcePacks.pending() == null
                 && !MultiServerClient.manager().resourcePacks().cache().isPreparing()
                 && client.getOverlay() == null, 4000);
+        PackPresentationProbe.expectSplashes(context, presentations, 2, "Corrupt server pack and its forced fallback both use the vanilla loading screen");
         context.runOnClient(client -> {
             check(session.resourcePacks.packs().isEmpty() && marker(client).isEmpty(),
                     "A corrupt texture fails the resource reload and restores the previous pack stack");
@@ -391,7 +439,7 @@ public final class SessionFeaturesTest implements FabricClientGameTest {
         context.waitFor(client -> MultiServerClient.manager().selected() == target, 3000);
     }
 
-    private static String marker(MinecraftClient client) {
+    static String marker(MinecraftClient client) {
         var resource = client.getResourceManager().getResource(Identifier.of("multiserver", "test/marker.txt"));
         if (resource.isEmpty()) return "";
         try (var input = resource.get().getInputStream()) { return new String(input.readAllBytes(), StandardCharsets.UTF_8); }

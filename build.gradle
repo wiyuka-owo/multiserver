@@ -1,5 +1,5 @@
 plugins {
-    id 'fabric-loom' version '1.14.10'
+    id 'net.fabricmc.fabric-loom-remap' version '1.17.21'
     id 'maven-publish'
 }
 
@@ -7,7 +7,17 @@ version = project.mod_version
 group = project.maven_group
 base { archivesName = project.archives_base_name }
 
-repositories { mavenCentral() }
+repositories {
+    mavenCentral()
+    exclusiveContent {
+        forRepository { maven { url = 'https://maven.terraformersmc.com/releases' } }
+        filter { includeModule 'com.terraformersmc', 'modmenu' }
+    }
+    exclusiveContent {
+        forRepository { maven { url = 'https://api.modrinth.com/maven' } }
+        filter { includeModule 'maven.modrinth', 'flashback' }
+    }
+}
 
 loom { accessWidenerPath = file('src/main/resources/multiserver.accesswidener') }
 
@@ -16,6 +26,16 @@ dependencies {
     mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
     modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
     modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+    modCompileOnly("com.terraformersmc:modmenu:${project.modmenu_version}") { transitive = false }
+    // The fixture property also supports fully offline builds against the original, unmodified JAR.
+    if (project.hasProperty('flashbackJar')) {
+        modCompileOnly files(project.property('flashbackJar'))
+    } else {
+        modCompileOnly('maven.modrinth:flashback:JTAZ57qO') { transitive = false } // 0.39.10, MC 1.21.11
+    }
+    if (project.hasProperty('withModMenu')) {
+        modLocalRuntime("com.terraformersmc:modmenu:${project.modmenu_version}") { transitive = false }
+    }
     if (project.hasProperty('compatMods')) {
         modRuntimeOnly fileTree(dir: project.property('compatMods'), include: ['*.jar'])
         runtimeOnly fileTree(dir: '.local/compat-libraries', include: ['*.jar'], exclude: ['fabric-*.jar'])
@@ -59,8 +79,16 @@ tasks.named('processGametestResources') {
     inputs.property 'featuresOnly', project.hasProperty('featuresOnly')
     inputs.property 'lifecycleOnly', project.hasProperty('lifecycleOnly')
     inputs.property 'perfOnly', project.hasProperty('perfOnly')
+    inputs.property 'settingsOnly', project.hasProperty('settingsOnly')
+    inputs.property 'flashbackOnly', project.hasProperty('flashbackOnly')
     filesMatching('fabric.mod.json') {
         filter { line ->
+            if (project.hasProperty('flashbackOnly') && line.contains('"fabric-client-gametest"')) {
+                return '  "entrypoints": { "fabric-client-gametest": ["com.wiyuka.multiserver.test.FlashbackSessionsTest"] },'
+            }
+            if (project.hasProperty('settingsOnly') && line.contains('"fabric-client-gametest"')) {
+                return '  "entrypoints": { "fabric-client-gametest": ["com.wiyuka.multiserver.test.SettingsRecoveryTest"] },'
+            }
             if (project.hasProperty('lifecycleOnly') && line.contains('"fabric-client-gametest"')) {
                 return '  "entrypoints": { "fabric-client-gametest": ["com.wiyuka.multiserver.test.SessionLifecycleTest"] },'
             }

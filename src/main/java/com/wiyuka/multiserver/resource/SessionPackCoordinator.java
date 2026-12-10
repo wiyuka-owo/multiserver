@@ -87,7 +87,7 @@ public final class SessionPackCoordinator {
 
     private void startReload(Target target) {
         reloading = true;
-        cache.prepareReload(loaded);
+        cache.prepareReload(loaded, target.packs());
 
         var loader = (ServerResourcePackLoaderAccessor) client.getServerResourcePackProvider();
         loader.multiserver$reload(createReloadContext(target));

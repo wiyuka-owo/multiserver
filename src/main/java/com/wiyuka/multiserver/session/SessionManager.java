@@ -1,8 +1,12 @@
 package com.wiyuka.multiserver.session;
 
 import com.wiyuka.multiserver.MultiServerClient;
+import com.wiyuka.multiserver.MultiServerConfig;
 import com.wiyuka.multiserver.mixin.CommonHandlerAccessor;
 import com.wiyuka.multiserver.resource.SessionPackCoordinator;
+import com.wiyuka.multiserver.recording.FlashbackVersion;
+import com.wiyuka.multiserver.recording.RecordingMode;
+import com.wiyuka.multiserver.recording.SessionRecordings;
 import com.wiyuka.multiserver.ui.SessionScreen;
 import com.wiyuka.multiserver.ui.SwitchAnimation;
 import java.util.ArrayList;
@@ -22,12 +26,16 @@ import net.minecraft.client.network.ClientCommonNetworkHandler;
 import net.minecraft.client.network.ClientPlayNetworkHandler;
 import net.minecraft.client.network.ServerInfo;
 import net.minecraft.client.option.KeyBinding;
+import net.minecraft.client.session.report.ReporterEnvironment;
 import net.minecraft.network.ClientConnection;
 import net.minecraft.network.listener.PacketListener;
+import net.minecraft.network.packet.Packet;
 import net.minecraft.text.Text;
 
 public final class SessionManager {
-    public static final int MAX_SESSIONS = 4;
+    private int maxSessions;
+    private RecordingMode recordingMode = RecordingMode.ALL;
+    private SessionRecordings recordings = SessionRecordings.NONE;
 
     private final MinecraftClient client;
     private final List<ServerSession> sessions = new ArrayList<>();
@@ -42,8 +50,9 @@ public final class SessionManager {
     private boolean stopping;
     private Text notice = Text.empty();
 
-    public SessionManager(MinecraftClient client) {
+    public SessionManager(MinecraftClient client, int maxSessions) {
         this.client = client;
+        this.maxSessions = maxSessions;
         this.resourcePacks = new SessionPackCoordinator(client, this);
         this.visible = new VisibleClient(client);
         this.worldSaves = new WorldSaves(client);
@@ -55,6 +64,34 @@ public final class SessionManager {
 
     public ServerSession selected() {
         return selected;
+    }
+
+    public int maxSessions() {
+        return maxSessions;
+    }
+
+    public void initializeRecordings(RecordingMode initial) {
+        recordingMode = initial;
+        if (FlashbackVersion.supported()) {
+            recordings = new com.wiyuka.multiserver.compat.flashback.FlashbackRecordings(client, this);
+        }
+    }
+
+    public RecordingMode recordingMode() { return recordingMode; }
+
+    public void setRecordingMode(RecordingMode mode) {
+        if (recordingMode == mode) return;
+        recordingMode = java.util.Objects.requireNonNull(mode);
+        recordings.modeChanged();
+    }
+
+    /** Main thread only: unlike selected(), reflects the temporarily applied background context. */
+    public ServerSession appliedSession() { return context == null ? selected : context; }
+
+    public void setMaxSessions(int limit) {
+        if (!MultiServerConfig.valid(limit)) throw new IllegalArgumentException("Invalid session limit");
+        // The cap controls admission, not the lifetime of already-connected worlds.
+        maxSessions = limit;
     }
 
     public SwitchAnimation animation() {
@@ -96,23 +133,42 @@ public final class SessionManager {
             }
         }
 
-        long activeCount = sessions.stream().filter(session -> !session.closed).count();
-        if (activeCount >= MAX_SESSIONS) {
-            showNotice(Text.translatable("multiserver.limit", MAX_SESSIONS));
+        return beginSession(server, false);
+    }
+
+    // Vanilla has confirmed the save. Merely browsing, cancelling or selecting a
+    // locked save never detaches the foreground session.
+    public boolean prepareLocalWorld(String name) {
+        if (stopping || isBackground()) return false;
+        return beginSession(new ServerInfo(name, "", ServerInfo.ServerType.OTHER), true);
+    }
+
+    private boolean beginSession(ServerInfo server, boolean local) {
+        if (sessions.stream().filter(session -> !session.closed).count() >= maxSessions) {
+            showNotice(Text.translatable("multiserver.limit", maxSessions));
             return false;
         }
+        if (selected != null && !selected.joined) return false;
 
         animation.cancel();
         ServerSession previous = selected;
         suspendSelected();
+        // A world-loading/progress screen belongs to this launch, not to the old session.
+        if (local && previous != null) previous.state.screen = null;
         visible.clearWorld();
-        visible.installFreshUi(server);
+        visible.installFreshUi(local ? ReporterEnvironment.ofIntegratedServer() : ReporterEnvironment.ofThirdPartyServer(server.address));
 
         selected = new ServerSession(server, client);
         selected.returnSession = previous;
         sessions.add(selected);
         notice = Text.empty();
         return true;
+    }
+
+    public void bindLocalWorld(ClientConnection connection) {
+        // startIntegratedServer installed both objects; bind before the first login tick.
+        selected.localServer = client.getServer();
+        bind(selected, connection);
     }
 
     public void bind(ClientConnection connection) {
@@ -141,18 +197,11 @@ public final class SessionManager {
 
     public void joined(ClientPlayNetworkHandler handler) {
         ServerSession session = find(handler.getConnection());
-        if (session == null && client.isInSingleplayer()) {
-            ServerInfo info = new ServerInfo(client.getServer().getSaveProperties().getLevelName(), "", ServerInfo.ServerType.OTHER);
-            session = new ServerSession(info, client);
-            session.connection = handler.getConnection();
-            sessions.add(session);
-            selected = session;
-        }
-
         if (session == null) return;
         session.joined = true;
         session.returnSession = null;
         session.state.capture(client);
+        recordings.joined(session);
         MultiServerClient.LOGGER.info("Session joined: {} ({} connections)", session.server.name, sessions.size());
     }
 
@@ -165,7 +214,19 @@ public final class SessionManager {
         return true;
     }
 
+    public void loginFailed(ClientConnection connection, Text reason, boolean invalidSession) {
+        if (!client.isOnThread()) return;
+        ServerSession attempt = find(connection);
+        if (attempt == null || attempt.joined || attempt.closed) return;
+        attempt.invalidSession = invalidSession;
+        attempt.markClosed(reason);
+    }
+
     public void applyPacket(PacketListener listener, Runnable action) {
+        applyPacket(null, listener, action);
+    }
+
+    public void applyPacket(Packet<?> packet, PacketListener listener, Runnable action) {
         if (!(listener instanceof ClientCommonNetworkHandler)) {
             action.run();
             return;
@@ -178,7 +239,11 @@ public final class SessionManager {
         if (session == null) {
             action.run();
         } else if (!session.closed) {
-            inSession(session, action);
+            if (packet == null || recordings == SessionRecordings.NONE) inSession(session, action);
+            else inSession(session, () -> {
+                recordings.packet(packet, listener);
+                action.run();
+            });
         }
     }
 
@@ -222,6 +287,7 @@ public final class SessionManager {
 
         removeClosedSessions();
         resourcePacks.tick();
+        recordings.tick();
     }
 
     private void tickAnimationAndInputs() {
@@ -236,7 +302,7 @@ public final class SessionManager {
         if (selected == null) return;
 
         selected.state.capture(client);
-        if (!selected.joined && isExitScreen(client.currentScreen)) {
+        if (!selected.closed && !selected.joined && isExitScreen(client.currentScreen)) {
             selected.markClosed(Text.translatable("multiserver.connection_cancelled"));
         }
     }
@@ -307,12 +373,14 @@ public final class SessionManager {
 
         client.updateWindowTitle();
         target.state.capture(client);
+        recordings.joined(target);
         MultiServerClient.LOGGER.info("Visible session: {}", target.server.name);
     }
 
     private void suspendSelected() {
         if (selected == null || selected.closed) return;
 
+        recordings.leavingForeground(selected);
         visible.finishInteraction();
         visible.releaseInput();
         selected.state.capture(client);
@@ -335,6 +403,7 @@ public final class SessionManager {
     private void disconnect(ServerSession session, Text reason) {
         if (!sessions.contains(session)) return;
 
+        if (!session.closed) session.manualDisconnect = true;
         session.markClosed(reason);
         removeClosedSessions();
 
@@ -357,6 +426,7 @@ public final class SessionManager {
     }
 
     private void cleanupClosedSession(ServerSession session) {
+        recordings.closing(session, session.manualDisconnect);
         if (session.connection != null && session.connection.isOpen()) {
             session.connection.disconnect(Text.translatable("multiserver.disconnected"));
         }
@@ -379,13 +449,18 @@ public final class SessionManager {
     }
 
     private void handleSelectedClosed(ServerSession closing) {
+        // Keep the vanilla auth failure screen (and optional re-login buttons) while
+        // restoring the live world underneath. Never close or reconnect its socket.
+        Screen loginError = closing.invalidSession && client.currentScreen instanceof DisconnectedScreen
+                ? client.currentScreen : null;
         animation.cancel();
         visible.clearWorld();
         selected = null;
 
         if (!sessions.isEmpty()) {
             activate(sessions.contains(closing.returnSession) ? closing.returnSession : sessions.getFirst());
-            client.inGameHud.setOverlayMessage(notice, false);
+            if (loginError != null) client.setScreen(loginError);
+            else client.inGameHud.setOverlayMessage(notice, false);
         } else if (!(client.currentScreen instanceof DisconnectedScreen)) {
             client.setScreen(new DisconnectedScreen(exitScreen(closing), Text.translatable("disconnect.lost"), notice));
         }
@@ -410,6 +485,7 @@ public final class SessionManager {
     public void stop() {
         stopping = true;
         animation.cancel();
+        recordings.stop();
         resourcePacks.cache().close();
         disconnectAllSessions();
         worldSaves.awaitAll();

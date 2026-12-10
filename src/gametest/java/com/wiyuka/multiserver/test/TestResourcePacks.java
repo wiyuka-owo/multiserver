@@ -41,6 +41,17 @@ final class TestResourcePacks implements AutoCloseable {
             entry(zip, "pack.mcmeta", "{\"pack\":{\"description\":\"MultiServer test " + marker
                     + "\",\"min_format\":" + format + ",\"max_format\":" + format + "}}");
             entry(zip, "assets/multiserver/test/marker.txt", marker);
+            if (marker.equals("A")) {
+                // A server pack overriding this shader changes ImmediatelyFast's runtime atlas mode.
+                // Read the vanilla asset at test time rather than redistributing Minecraft's shader.
+                String shader = "assets/minecraft/shaders/core/rendertype_text.vsh";
+                try (var vanilla = TestResourcePacks.class.getResourceAsStream("/" + shader)) {
+                    if (vanilla == null) throw new IOException("Missing vanilla shader fixture: " + shader);
+                    zip.putNextEntry(new ZipEntry(shader));
+                    vanilla.transferTo(zip);
+                    zip.closeEntry();
+                }
+            }
             if (marker.equals("Broken")) {
                 entry(zip, "assets/multiserver/textures/reload_failure.png", "not a PNG");
             }

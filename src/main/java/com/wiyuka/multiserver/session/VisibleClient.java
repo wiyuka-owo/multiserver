@@ -7,7 +7,6 @@ import net.minecraft.client.gui.hud.InGameHud;
 import net.minecraft.client.gui.screen.Screen;
 import net.minecraft.client.gui.screen.multiplayer.MultiplayerScreen;
 import net.minecraft.client.input.Input;
-import net.minecraft.client.network.ServerInfo;
 import net.minecraft.client.network.SocialInteractionsManager;
 import net.minecraft.client.network.message.MessageHandler;
 import net.minecraft.client.option.KeyBinding;
@@ -42,14 +41,14 @@ final class VisibleClient {
         client.getSoundManager().stopAll();
     }
 
-    void installFreshUi(ServerInfo server) {
+    void installFreshUi(ReporterEnvironment environment) {
         MinecraftClientAccessor access = (MinecraftClientAccessor) client;
         access.multiserver$setHud(new InGameHud(client));
         access.multiserver$setMessages(new MessageHandler(client));
         access.multiserver$setToasts(new ToastManager(client, client.options));
         access.multiserver$setSocial(new SocialInteractionsManager(client, access.multiserver$getUserApiService()));
         access.multiserver$setReports(AbuseReportContext.create(
-                ReporterEnvironment.ofThirdPartyServer(server.address), access.multiserver$getUserApiService()));
+                environment, access.multiserver$getUserApiService()));
     }
 
     // 世界应用到 client 后调用，资源在渲染器卸下期间切换

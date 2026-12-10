@@ -13,6 +13,6 @@ abstract class PacketEntryMixin {
     @WrapOperation(method = "apply", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/network/packet/Packet;apply(Lnet/minecraft/network/listener/PacketListener;)V"))
     private void multiserver$applyInSession(Packet<?> packet, PacketListener listener, Operation<Void> original) {
-        MultiServerClient.manager().applyPacket(listener, () -> original.call(packet, listener));
+        MultiServerClient.manager().applyPacket(packet, listener, () -> original.call(packet, listener));
     }
 }

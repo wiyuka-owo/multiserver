@@ -73,8 +73,9 @@ final class LocalTestServer implements AutoCloseable {
 
     boolean ready() {
         try {
-            if (!process.isAlive()) throw new AssertionError("Test server exited: " + Files.readString(log));
-            return Files.readString(log).contains("RCON running on");
+            String output = consoleOutput();
+            if (!process.isAlive()) throw new AssertionError("Test server exited: " + output);
+            return output.contains("RCON running on");
         } catch (IOException exception) {
             throw new AssertionError(exception);
         }
@@ -94,7 +95,13 @@ final class LocalTestServer implements AutoCloseable {
     }
 
     long loginCount() throws IOException {
-        return Files.readAllLines(log).stream().filter(line -> line.contains("logged in with entity id")).count();
+        return consoleOutput().lines().filter(line -> line.contains("logged in with entity id")).count();
+    }
+
+    private String consoleOutput() throws IOException {
+        // The child JVM may emit localized diagnostics, or still be writing a multibyte character.
+        // We only match ASCII server markers; do not fail the test on a malformed log byte.
+        return new String(Files.readAllBytes(log), StandardCharsets.UTF_8);
     }
 
     private static void send(Socket socket, int id, int type, String text) throws IOException {

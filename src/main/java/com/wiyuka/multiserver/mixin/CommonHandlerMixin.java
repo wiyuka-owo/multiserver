@@ -1,6 +1,7 @@
 package com.wiyuka.multiserver.mixin;
 
 import com.wiyuka.multiserver.MultiServerClient;
+import com.wiyuka.multiserver.resource.ResourceCompatibility;
 import net.minecraft.client.network.ClientCommonNetworkHandler;
 import net.minecraft.client.session.telemetry.WorldSession;
 import net.minecraft.network.ClientConnection;
@@ -42,8 +43,9 @@ abstract class CommonHandlerMixin {
             target = FORCE_MAIN_THREAD,
             shift = At.Shift.AFTER), cancellable = true)
     private void multiserver$keepResourcePacksIsolated(ResourcePackSendS2CPacket packet, CallbackInfo ci) {
-        var session = MultiServerClient.manager().find(connection);
-        if (session != null) {
+        var manager = MultiServerClient.manager();
+        var session = manager.find(connection);
+        if (session != null && !ResourceCompatibility.usesNativeReplayPacks(session, manager.selected())) {
             session.resourcePacks.receive(packet);
             ci.cancel();
         }
@@ -53,8 +55,11 @@ abstract class CommonHandlerMixin {
             target = FORCE_MAIN_THREAD,
             shift = At.Shift.AFTER), cancellable = true)
     private void multiserver$removeOwnedResourcePacks(ResourcePackRemoveS2CPacket packet, CallbackInfo ci) {
-        var session = MultiServerClient.manager().find(connection);
-        if (session != null) {
+        var manager = MultiServerClient.manager();
+        var session = manager.find(connection);
+        // Only the selected replay may remove from its native global loader. A hidden connection
+        // (replay or otherwise) must never remove a pack from the world the user is currently viewing.
+        if (session != null && !ResourceCompatibility.usesNativeReplayPacks(session, manager.selected())) {
             session.resourcePacks.remove(packet);
             ci.cancel();
         }
